@@ -5,16 +5,25 @@ import DHT22
 import json
 import signal
 import os
-from config import load_config, get_fan_force_until, set_fan_force_until, get_device_override
+from config import (
+    load_config, get_fan_force_until, set_fan_force_until, get_device_override,
+    get_predict_enabled, set_last_prediction,
+)
+from humidity_model import fit_relaxation
 
 
 # timer settings
 sleep_time = 5          # [s] sleep for this time at the end of each loop
+humidity_window = 5 * 60   # [s] how much recent humidity history to keep for the bounce-back predictor
 
 # humidity thresholds and fan/humidifier timers are adjustable from the web
 # interface and are re-read from config.json every loop iteration (see load_config())
 purging = False
 humidifying = False
+humidity_history = []     # [(timestamp, humidity), ...] recent readings, for the bounce-back predictor
+humidity_low_since = None  # when humidity first dropped below hum_low while the humidifier was off
+last_fan_off_ts = None      # when the fan last turned off, so the predictor only sees this recovery episode
+prev_fan_on = False
 
 
 # logging folders and filenames
@@ -90,16 +99,58 @@ try:
         humidifier_on = cfg["humidifier_on"]
         humidifier_pause = cfg["humidifier_pause"]
         purge_max = cfg["purge_max"]
+        predict_max_wait = cfg["predict_max_wait"]
 
         now_ts = time.time()
 
+        # track recent humidity history, and when the fan last turned off, for the
+        # bounce-back predictor below
+        humidity_history.append((now_ts, humidity))
+        humidity_history[:] = [(t, h) for t, h in humidity_history if now_ts - t <= humidity_window]
+        fan_is_on = pi.read(fanpin) == on
+        if prev_fan_on and not fan_is_on:
+            last_fan_off_ts = now_ts
+        prev_fan_on = fan_is_on
+
         # --- humidifier control ---
-        # if humidity is below threshold, start humidifying (in bursts, see below)
+        # if humidity is below threshold, consider starting to humidify (in bursts,
+        # see below) - unless it's expected to recover above hum_low on its own
+        # (e.g. it usually bounces back once venting stops), in which case hold off
         if humidity<hum_low:
-            humidifying = True
+            if not humidifying:
+                if get_predict_enabled():
+                    if humidity_low_since is None:
+                        humidity_low_since = now_ts
+
+                    window = [(t, h) for t, h in humidity_history
+                              if last_fan_off_ts is None or t >= last_fan_off_ts]
+                    prediction = fit_relaxation(window)
+                    set_last_prediction({**prediction, "computed_at": now_ts} if prediction else None)
+
+                    if prediction is not None:
+                        # confident fit: trust its answer either way
+                        bouncing_back = prediction["h_eq"] >= hum_low
+                    else:
+                        # not enough data yet to tell; give it the benefit of the
+                        # doubt, bounded by predict_max_wait below
+                        bouncing_back = True
+                    waited_too_long = (now_ts - humidity_low_since) >= predict_max_wait
+                    if waited_too_long:
+                        bouncing_back = False
+
+                    if not bouncing_back:
+                        humidifying = True
+                else:
+                    # predictor disabled: original immediate behavior
+                    humidity_low_since = None
+                    humidifying = True
         # if humidity is high, stop humidifying
         elif humidity>hum_high:
             humidifying = False
+
+        if humidity>=hum_low:
+            humidity_low_since = None
+
         # if humidity higher than hum_purge, stop humidifying and purge tent with fan
         if humidity>hum_purge:
             humidifying = False

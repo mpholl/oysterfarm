@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 import json
+import os
 import time
 from pathlib import Path
 from datetime import datetime, timedelta
-from flask import Flask, jsonify, request, Response
+from flask import Flask, jsonify, request, Response, send_from_directory
 from config import (
     load_config, save_config,
     get_fan_force_until, set_fan_force_until,
     get_device_override, set_device_override, DEVICE_OVERRIDE_STATES,
+    get_timelapse_enabled, set_timelapse_enabled, request_timelapse_snapshot,
+    STILLS_DIR, VIDEOS_DIR, LATEST_STILL_PATH, TIMELAPSE_PERIODS,
+    get_predict_enabled, set_predict_enabled, get_last_prediction,
 )
 
 # ========= Configuration =========
@@ -224,6 +228,64 @@ def index():
           <button type="button" data-state="off">Off</button>
         </div>
         <span id="overrideStatus" style="margin-left:auto;"></span>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <h3 style="margin:0 0 8px 0;">Bounce-back predictor</h3>
+      <div class="controls" style="margin-bottom:8px;">
+        <span>Predict before humidifying:</span>
+        <div class="toggle-group" data-predict-enabled>
+          <button type="button" data-enabled="false">Off</button>
+          <button type="button" data-enabled="true">On</button>
+        </div>
+        <label>Max wait (min):
+          <input type="number" id="predict_max_wait" min="0" step="0.5" style="width:70px;">
+        </label>
+        <button type="button" id="predictMaxWaitSave">Save</button>
+        <span id="predictStatus" style="margin-left:auto;"></span>
+      </div>
+      <div id="predictLast" style="color:var(--muted); font-size:14px;"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <h3 style="margin:0 0 8px 0;">Timelapse</h3>
+      <div class="controls" style="margin-bottom:12px;">
+        <span>Capture:</span>
+        <div class="toggle-group" data-timelapse-enabled>
+          <button type="button" data-enabled="false">Stopped</button>
+          <button type="button" data-enabled="true">Running</button>
+        </div>
+        <label>Interval (min):
+          <input type="number" id="timelapse_interval" min="0" step="0.5" style="width:70px;">
+        </label>
+        <button type="button" id="timelapseIntervalSave">Save</button>
+        <button type="button" id="timelapseSnapshot">Capture now</button>
+        <span id="timelapseStatus" style="margin-left:auto;"></span>
+      </div>
+      <img id="timelapseThumb" alt="Latest still" style="max-width:100%; max-height:300px; border-radius:8px;" hidden>
+      <div id="timelapseThumbEmpty" style="color:var(--muted); font-size:14px;">No still captured yet.</div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <h3 style="margin:0 0 8px 0;">Download timelapses</h3>
+      <div class="controls" style="margin-bottom:0;">
+        <label>Daily:
+          <select id="videos_daily" style="min-width:140px;"></select>
+        </label>
+        <button type="button" class="timelapse-download" data-period="daily">Download</button>
+        <label>Weekly:
+          <select id="videos_weekly" style="min-width:140px;"></select>
+        </label>
+        <button type="button" class="timelapse-download" data-period="weekly">Download</button>
+        <label>Monthly:
+          <select id="videos_monthly" style="min-width:140px;"></select>
+        </label>
+        <button type="button" class="timelapse-download" data-period="monthly">Download</button>
+        <label>Yearly:
+          <select id="videos_yearly" style="min-width:140px;"></select>
+        </label>
+        <button type="button" class="timelapse-download" data-period="yearly">Download</button>
       </div>
     </div>
 
@@ -492,6 +554,207 @@ def index():
     loadOverride('fan');
     loadOverride('humidifier');
 
+    function renderPredictEnabled(enabled) {{
+      document.querySelectorAll('[data-predict-enabled] button').forEach(btn => {{
+        btn.classList.toggle('active', (btn.dataset.enabled === 'true') === enabled);
+      }});
+    }}
+
+    function renderLastPrediction(pred) {{
+      const el = document.getElementById('predictLast');
+      if (!pred) {{
+        el.textContent = 'No recent prediction.';
+        return;
+      }}
+      const age = Math.round((Date.now() / 1000) - pred.computed_at);
+      el.textContent = `Last prediction (${{age}}s ago): settles at ${{pred.h_eq.toFixed(1)}}%RH, `
+        + `tau=${{Math.round(pred.tau)}}s, R²=${{pred.r2.toFixed(2)}}`;
+    }}
+
+    async function loadPredictStatus() {{
+      try {{
+        const res = await fetch('/api/predict', {{ cache: 'no-store' }});
+        const data = await res.json();
+        renderPredictEnabled(data.enabled);
+        renderLastPrediction(data.last_prediction);
+        if (document.activeElement.id !== 'predict_max_wait') {{
+          document.getElementById('predict_max_wait').value = data.max_wait / 60;
+        }}
+      }} catch (e) {{
+        console.error(e);
+      }}
+    }}
+
+    document.querySelectorAll('[data-predict-enabled] button').forEach(btn => {{
+      btn.addEventListener('click', async () => {{
+        const status = document.getElementById('predictStatus');
+        status.textContent = 'Updating…';
+        try {{
+          const res = await fetch('/api/predict', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ enabled: btn.dataset.enabled === 'true' }}),
+          }});
+          const data = await res.json();
+          renderPredictEnabled(data.enabled);
+          status.textContent = '';
+        }} catch (e) {{
+          console.error(e);
+          status.textContent = 'Failed to update';
+        }}
+      }});
+    }});
+
+    document.getElementById('predictMaxWaitSave').addEventListener('click', async () => {{
+      const status = document.getElementById('predictStatus');
+      status.textContent = 'Saving…';
+      const minutes = parseFloat(document.getElementById('predict_max_wait').value);
+      try {{
+        const res = await fetch('/api/predict', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ max_wait: minutes * 60 }}),
+        }});
+        const data = await res.json();
+        if (!res.ok) {{
+          status.textContent = data.error || 'Failed to save';
+          return;
+        }}
+        status.textContent = 'Saved';
+      }} catch (e) {{
+        console.error(e);
+        status.textContent = 'Failed to save';
+      }}
+    }});
+
+    loadPredictStatus();
+    setInterval(loadPredictStatus, 5000);
+
+    function renderTimelapseEnabled(enabled) {{
+      document.querySelectorAll('[data-timelapse-enabled] button').forEach(btn => {{
+        btn.classList.toggle('active', (btn.dataset.enabled === 'true') === enabled);
+      }});
+    }}
+
+    function renderTimelapseThumb(hasStill) {{
+      const img = document.getElementById('timelapseThumb');
+      const empty = document.getElementById('timelapseThumbEmpty');
+      if (hasStill) {{
+        img.src = `/timelapse/latest.jpg?t=${{Date.now()}}`;
+        img.hidden = false;
+        empty.hidden = true;
+      }} else {{
+        img.hidden = true;
+        empty.hidden = false;
+      }}
+    }}
+
+    async function loadTimelapseStatus() {{
+      try {{
+        const res = await fetch('/api/timelapse', {{ cache: 'no-store' }});
+        const data = await res.json();
+        renderTimelapseEnabled(data.enabled);
+        renderTimelapseThumb(data.has_latest_still);
+        if (document.activeElement.id !== 'timelapse_interval') {{
+          document.getElementById('timelapse_interval').value = data.interval / 60;
+        }}
+      }} catch (e) {{
+        console.error(e);
+      }}
+    }}
+
+    document.querySelectorAll('[data-timelapse-enabled] button').forEach(btn => {{
+      btn.addEventListener('click', async () => {{
+        const status = document.getElementById('timelapseStatus');
+        status.textContent = 'Updating…';
+        try {{
+          const res = await fetch('/api/timelapse', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ enabled: btn.dataset.enabled === 'true' }}),
+          }});
+          const data = await res.json();
+          renderTimelapseEnabled(data.enabled);
+          status.textContent = '';
+        }} catch (e) {{
+          console.error(e);
+          status.textContent = 'Failed to update';
+        }}
+      }});
+    }});
+
+    document.getElementById('timelapseIntervalSave').addEventListener('click', async () => {{
+      const status = document.getElementById('timelapseStatus');
+      status.textContent = 'Saving…';
+      const minutes = parseFloat(document.getElementById('timelapse_interval').value);
+      try {{
+        const res = await fetch('/api/timelapse', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ interval: minutes * 60 }}),
+        }});
+        const data = await res.json();
+        if (!res.ok) {{
+          status.textContent = data.error || 'Failed to save';
+          return;
+        }}
+        status.textContent = 'Saved';
+      }} catch (e) {{
+        console.error(e);
+        status.textContent = 'Failed to save';
+      }}
+    }});
+
+    document.getElementById('timelapseSnapshot').addEventListener('click', async () => {{
+      const status = document.getElementById('timelapseStatus');
+      status.textContent = 'Capturing…';
+      try {{
+        await fetch('/api/timelapse/snapshot', {{ method: 'POST' }});
+        setTimeout(loadTimelapseStatus, 3000);
+        status.textContent = 'Capture requested';
+      }} catch (e) {{
+        console.error(e);
+        status.textContent = 'Failed to request capture';
+      }}
+    }});
+
+    async function loadTimelapseVideos(period) {{
+      const select = document.getElementById(`videos_${{period}}`);
+      try {{
+        const res = await fetch(`/api/timelapse/videos/${{period}}`, {{ cache: 'no-store' }});
+        const data = await res.json();
+        select.innerHTML = '';
+        if (!data.videos || data.videos.length === 0) {{
+          select.innerHTML = '<option value="">No videos yet</option>';
+          return;
+        }}
+        for (const name of data.videos) {{
+          const opt = document.createElement('option');
+          opt.value = name;
+          opt.textContent = name;
+          select.appendChild(opt);
+        }}
+      }} catch (e) {{
+        console.error(e);
+      }}
+    }}
+
+    document.querySelectorAll('.timelapse-download').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        const period = btn.dataset.period;
+        const select = document.getElementById(`videos_${{period}}`);
+        if (select.value) {{
+          window.location.href = `/timelapse/download/${{period}}/${{select.value}}`;
+        }}
+      }});
+    }});
+
+    loadTimelapseStatus();
+    setInterval(loadTimelapseStatus, 5000);
+    for (const period of ['daily', 'weekly', 'monthly', 'yearly']) {{
+      loadTimelapseVideos(period);
+    }}
+
     let timer = null;
 
     async function loadData() {{
@@ -636,6 +899,93 @@ def api_override(device):
 
     set_device_override(device, state)
     return jsonify({"state": state})
+
+@app.route("/api/predict", methods=["GET", "POST"])
+def api_predict():
+    if request.method == "GET":
+        cfg = load_config()
+        return jsonify({
+            "enabled": get_predict_enabled(),
+            "max_wait": cfg["predict_max_wait"],
+            "last_prediction": get_last_prediction(),
+        })
+
+    body = request.get_json(silent=True) or {}
+    if "enabled" in body:
+        set_predict_enabled(bool(body["enabled"]))
+    if "max_wait" in body:
+        try:
+            max_wait = float(body["max_wait"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid 'max_wait'"}), 400
+        if max_wait <= 0:
+            return jsonify({"error": "max_wait must be positive"}), 400
+        save_config({"predict_max_wait": max_wait})
+
+    cfg = load_config()
+    return jsonify({
+        "enabled": get_predict_enabled(),
+        "max_wait": cfg["predict_max_wait"],
+        "last_prediction": get_last_prediction(),
+    })
+
+def _timelapse_status():
+    cfg = load_config()
+    return {
+        "enabled": get_timelapse_enabled(),
+        "interval": cfg["timelapse_interval"],
+        "has_latest_still": os.path.exists(LATEST_STILL_PATH),
+    }
+
+@app.route("/api/timelapse", methods=["GET", "POST"])
+def api_timelapse():
+    if request.method == "GET":
+        return jsonify(_timelapse_status())
+
+    body = request.get_json(silent=True) or {}
+    if "enabled" in body:
+        set_timelapse_enabled(bool(body["enabled"]))
+    if "interval" in body:
+        try:
+            interval = float(body["interval"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid 'interval'"}), 400
+        if interval <= 0:
+            return jsonify({"error": "Interval must be positive"}), 400
+        save_config({"timelapse_interval": interval})
+    return jsonify(_timelapse_status())
+
+@app.route("/api/timelapse/snapshot", methods=["POST"])
+def api_timelapse_snapshot():
+    request_timelapse_snapshot()
+    return jsonify(_timelapse_status())
+
+@app.route("/timelapse/latest.jpg")
+def timelapse_latest_still():
+    if not os.path.exists(LATEST_STILL_PATH):
+        return jsonify({"error": "No still captured yet"}), 404
+    resp = send_from_directory(STILLS_DIR, "latest.jpg")
+    resp.cache_control.no_store = True
+    return resp
+
+@app.route("/api/timelapse/videos/<period>")
+def api_timelapse_videos(period):
+    if period not in TIMELAPSE_PERIODS:
+        return jsonify({"error": "Unknown period"}), 404
+    period_dir = os.path.join(VIDEOS_DIR, period)
+    if not os.path.isdir(period_dir):
+        return jsonify({"videos": []})
+    videos = sorted(
+        (name for name in os.listdir(period_dir) if name.endswith(".mp4")),
+        reverse=True,
+    )
+    return jsonify({"videos": videos})
+
+@app.route("/timelapse/download/<period>/<filename>")
+def timelapse_download(period, filename):
+    if period not in TIMELAPSE_PERIODS:
+        return jsonify({"error": "Unknown period"}), 404
+    return send_from_directory(os.path.join(VIDEOS_DIR, period), filename, as_attachment=True)
 
 @app.route("/api/data")
 def api_data():
