@@ -125,10 +125,12 @@ try:
                     window = [(t, h) for t, h in humidity_history
                               if last_fan_off_ts is None or t >= last_fan_off_ts]
                     prediction = fit_relaxation(window)
-                    set_last_prediction({**prediction, "computed_at": now_ts} if prediction else None)
-
                     if prediction is not None:
-                        # confident fit: trust its answer either way
+                        # confident fit: trust its answer either way. Only ever
+                        # record a confident fit, so the web dashboard keeps showing
+                        # the last good read instead of flickering to "none" the
+                        # moment a fresh dip starts and hasn't got enough data yet
+                        set_last_prediction({**prediction, "computed_at": now_ts})
                         bouncing_back = prediction["h_eq"] >= hum_low
                     else:
                         # not enough data yet to tell; give it the benefit of the
