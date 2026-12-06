@@ -13,6 +13,9 @@ from config import (
 webcam_device = "/dev/video0"
 loop_sleep = 10  # [s] how often to check whether it's time to capture/compile
 
+BLACK_MAX_BYTES = 10 * 1024  # [bytes] stills smaller than this are considered black (no light)
+KEEP_AROUND_LIGHT_ON = 2     # how many frames to keep right before/after light turns on, for context
+
 stop = False
 def handle_sig(signum, frame):
     global stop
@@ -49,6 +52,29 @@ def stills_for_day(day):
         for name in os.listdir(day_dir)
         if name.endswith(".jpg")
     )
+
+
+def cull_black_stills(day):
+    """Delete black (light-off) stills for a day before compiling it, keeping
+    only a couple of frames right around each light-on transition so the
+    video still shows the moment it happened."""
+    paths = stills_for_day(day)
+    if not paths:
+        return
+    is_black = [os.path.getsize(p) < BLACK_MAX_BYTES for p in paths]
+
+    keep = set()
+    for i in range(1, len(paths)):
+        if is_black[i - 1] and not is_black[i]:   # light just turned on
+            keep.update(range(max(0, i - KEEP_AROUND_LIGHT_ON), min(len(paths), i + KEEP_AROUND_LIGHT_ON)))
+
+    removed = 0
+    for i, (path, black) in enumerate(zip(paths, is_black)):
+        if black and i not in keep:
+            os.remove(path)
+            removed += 1
+    if removed:
+        print(f"Removed {removed} black stills for {day.isoformat()}")
 
 
 def compile_from_images(image_paths, out_path, fps=24):
@@ -97,6 +123,7 @@ def compile_daily(day):
     out_path = daily_video_path(day)
     if os.path.exists(out_path):
         return
+    cull_black_stills(day)
     if compile_from_images(stills_for_day(day), out_path):
         print(f"Compiled daily timelapse {out_path}")
 
